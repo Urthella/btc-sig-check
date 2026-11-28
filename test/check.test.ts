@@ -27,7 +27,7 @@ test("every kind of input this checks verifies, under each signature hash type f
   for (const [name, s] of Object.entries(kinds)) {
     const [kind, hashType] = name.split(" ");
     const results = check(s);
-    if (["script", undefined].includes(hashType) || name === "p2sh multisig" || name === "p2a") continue;
+    if (["script", undefined].includes(hashType) || name.includes("multisig") || name.startsWith("p2sh-p2wsh") || name === "p2wsh" || name === "p2a") continue;
     assert.ok(results.some((r) => r.kind === kind && r.hashType === hashType && r.ok), `${name}: ${JSON.stringify(results.filter((r) => !r.ok).slice(0, 2))}`);
     for (const r of results.filter((r) => r.ok !== undefined)) assert.equal(r.ok, true, `${name} input ${r.index}: ${r.reason}`);
   }
@@ -37,8 +37,8 @@ test("inputs this doesn't check are reported with why, never passed", () => {
   const { kinds } = load();
   const reasons = (name: string) => check(kinds[name]).filter((r) => r.ok === undefined).map((r) => r.reason);
   assert.ok(reasons("p2tr script path").some((r) => /a Taproot script path/.test(r!)));
-  assert.ok(reasons("p2wsh").some((r) => /a P2WSH script/.test(r!)));
-  assert.ok(reasons("p2sh multisig").some((r) => /a P2SH script other than P2WPKH/.test(r!)));
+  assert.ok(reasons("p2wsh script").some((r) => /a P2WSH script other than multisig/.test(r!)));
+
   assert.ok(reasons("p2a").includes("a pay-to-anchor output has no signature"));
 });
 
@@ -52,7 +52,7 @@ test("every checkable input of a block's first 25 transactions verifies", () => 
       checked++;
     }
   }
-  assert.equal(checked, 31, "the page's 31 inputs of kinds this checks");
+  assert.equal(checked, 33, "the page's 33 inputs of kinds this checks, two of them multisig");
 });
 
 /** The results of a saved transaction after `change` edits its parsed form or spent outputs. */
@@ -150,4 +150,58 @@ test("a P2PKH key that doesn't hash to the output fails", () => {
     "p2pkh",
   );
   assert.equal(r.reason, "the key doesn't hash to the output's key hash");
+});
+
+const MULTISIG = ["p2wsh-multisig", "p2sh-p2wsh-multisig", "p2sh-multisig"];
+
+test("multisig verifies, bare P2WSH, inside P2SH, and legacy P2SH", () => {
+  const { kinds } = load();
+  const seen = new Set<string>();
+  for (const name of ["p2wsh-multisig 2-of-3", "p2wsh-multisig 2-of-2", "p2wsh-multisig 3-of-7", "p2sh-p2wsh-multisig 2-of-3", "p2sh multisig"]) {
+    const results = check(kinds[name]).filter((r) => MULTISIG.includes(r.kind));
+    assert.ok(results.length, name);
+    for (const r of results) {
+      assert.equal(r.ok, true, `${name} input ${r.index}: ${r.reason}`);
+      seen.add(r.kind);
+    }
+  }
+  assert.deepEqual([...seen].sort(), [...MULTISIG].sort());
+  assert.equal(check(kinds["p2wsh-multisig 2-of-3"])[12].kind, "p2sh-multisig", "input 12 is a legacy P2SH 2-of-3");
+});
+
+test("scripts other than multisig stay unchecked, bare or inside P2SH", () => {
+  const { kinds } = load();
+  assert.ok(check(kinds["p2wsh script"]).some((r) => r.reason === "a P2WSH script other than multisig isn't checked"));
+  assert.ok(check(kinds["p2sh-p2wsh script"]).some((r) => r.kind === "p2sh-p2wsh" && r.reason === "a P2WSH script other than multisig isn't checked"));
+});
+
+/** The first multisig input of a saved transaction, after `change` edits it. */
+function multisigAfter(name: string, change: (items: Buffer[], tx: ReturnType<typeof parseTransaction>, i: number) => void) {
+  const results = changed(name, (tx, spent) => {
+    const i = check(load().kinds[name]).find((r) => MULTISIG.includes(r.kind))!.index;
+    change(tx.inputs[i].witness, tx, i);
+  });
+  return results.find((r) => MULTISIG.includes(r.kind) || r.kind === "p2wsh")!;
+}
+
+test("multisig follows OP_CHECKMULTISIG: signatures in the keys' order, an empty dummy, a script that hashes to the output", () => {
+  const name = "p2wsh-multisig 2-of-3";
+  const swapped = multisigAfter(name, (w) => ([w[1], w[2]] = [w[2], w[1]]));
+  assert.deepEqual([swapped.ok, swapped.reason], [false, "the signatures don't match the keys in their order"]);
+  const short = multisigAfter(name, (w) => w.splice(2, 1));
+  assert.deepEqual([short.ok, short.reason], [false, "1 signatures for a 2-of-3"]);
+  const dummy = multisigAfter(name, (w) => (w[0] = Buffer.of(1)));
+  assert.deepEqual([dummy.ok, dummy.reason], [false, "the dummy item isn't empty"]);
+  const script = multisigAfter(name, (w) => {
+    const ws = w.at(-1)!;
+    ws[5] ^= 1;
+  });
+  assert.deepEqual([script.ok, script.reason], [false, "the witness script doesn't hash to the output's script hash"]);
+  const forged = multisigAfter(name, (w) => (w[1][10] ^= 1));
+  assert.equal(forged.ok, false);
+  // One signature twice: a key can't be matched again.
+  const twice = multisigAfter(name, (w) => (w[2] = w[1]));
+  assert.deepEqual([twice.ok, twice.reason], [false, "the signatures don't match the keys in their order"]);
+  const unseen = multisigAfter(name, (w) => (w[2][w[2].length - 1] = 0x02));
+  assert.deepEqual([unseen.ok, unseen.reason], [undefined, "hash type NONE, which no mainnet input of this kind this saw uses, isn't checked"]);
 });

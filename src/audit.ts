@@ -83,7 +83,7 @@ export function audit({ block, txs }: Fetched): Report {
 export const exitCode = (report: Report) => (report.failures.length ? 1 : 0);
 
 const number = (n: number) => n.toLocaleString("en-US");
-const KIND_NAMES: Record<string, string> = { p2pkh: "P2PKH", p2wpkh: "P2WPKH", "p2sh-p2wpkh": "P2WPKH in P2SH", p2tr: "Taproot key path" };
+const KIND_NAMES: Record<string, string> = { p2pkh: "P2PKH", p2wpkh: "P2WPKH", "p2sh-p2wpkh": "P2WPKH in P2SH", p2tr: "Taproot key path", "p2wsh-multisig": "P2WSH multisig", "p2sh-p2wsh-multisig": "P2WSH multisig in P2SH", "p2sh-multisig": "P2SH multisig" };
 
 export function describe(report: Report): string {
   const of = report.block ? `the first ${number(report.transactions)} of block ${number(report.block.height)}'s ${number(report.block.transactions)} transactions, ${report.block.hash}` : `${number(report.transactions)} transactions`;

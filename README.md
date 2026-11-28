@@ -5,14 +5,14 @@ public Esplora API serves them (mempool.space by default), with no node and no l
 input, `btc-sig-check`:
 
 1. **tells what it spends** from the spent output's script: P2PKH, P2WPKH, P2WPKH inside P2SH,
-   or a Taproot key;
+   multisig in P2WSH, in P2WSH inside P2SH or in P2SH, or a Taproot key;
 2. **rebuilds what was signed**, by that output's rules: the legacy signature hash, BIP143's for
    SegWit v0, or BIP341's for Taproot, under the signature's own hash type;
 3. **verifies the signature**: ECDSA through Node's crypto, BIP-340 Schnorr in its own BigInt
    secp256k1, since Node has none.
 
-Inputs it doesn't check, like scripts and multisig, are counted with why. It exits 1 if a
-signature doesn't verify.
+Inputs it doesn't check, like Taproot script paths and scripts other than multisig, are counted
+with why. It exits 1 if a signature doesn't verify.
 
 ## Why
 
@@ -30,6 +30,9 @@ the bytes, and shows what each covers on real transactions:
 - **Pay-to-anchor outputs are everywhere:** in block 977,916, 393 of the 2,200 transactions spent a
   BIP431 pay-to-anchor output, which anyone can spend to bump a transaction's fee. It has no
   signature.
+- **Most scripts are multisig:** of that block's 176 P2WSH and P2SH script inputs, 151 were plain
+  multisig, 2-of-3 mostly, and every one verified. The other 25 were conditional scripts like
+  Lightning's.
 
 ## Quick start
 
@@ -46,8 +49,11 @@ the first 2,200 of block 977,916's 2,200 transactions, 0000000000000000000165a20
   Taproot key path: 1,607 of 1,607 signatures verify (DEFAULT 1,077, ALL 518, SINGLE|ANYONECANPAY 12)
   P2PKH: 1,546 of 1,546 signatures verify (ALL 1,545, ALL|ANYONECANPAY 1)
   P2WPKH in P2SH: 701 of 701 signatures verify (ALL 701)
-  not checked: 393 × a pay-to-anchor output has no signature; 169 × a Taproot script path spend isn't checked; 89 × a P2WSH script isn't checked; 87 × a P2SH script other than P2WPKH isn't checked
-  check: 8,863 of 8,863 signatures verify
+  P2WSH multisig: 71 of 71 signatures verify (ALL 71)
+  P2WSH multisig in P2SH: 70 of 70 signatures verify (ALL 70)
+  P2SH multisig: 10 of 10 signatures verify (ALL 10)
+  not checked: 393 × a pay-to-anchor output has no signature; 169 × a Taproot script path spend isn't checked; 25 × a P2WSH script other than multisig isn't checked
+  check: 9,014 of 9,014 signatures verify
 ```
 
 - `--block HEIGHT|HASH` picks the block: the newest by default.
@@ -75,10 +81,16 @@ check: bytes that don't hash to the transaction asked for, or bad arguments.
   its hash type. It's checked against the output's key, over BIP341's tagged hash of every spent
   amount and script, the transaction and its outputs, as the hash type says. DEFAULT, ALL and
   SINGLE|ANYONECANPAY are checked; a type BIP341 doesn't define fails.
+- **Multisig**, `OP_m <key>... OP_n OP_CHECKMULTISIG`, as `OP_CHECKMULTISIG` runs it:
+  - an empty dummy item, then m signatures, each verifying against a key after the last one that
+    did, so they must come in the keys' order, and no key counts twice;
+  - in P2WSH, the witness script must hash to the output's program and signatures cover BIP143's
+    hash of it; inside P2SH, the redeem script must hash to the output's hash first;
+  - in legacy P2SH, the redeem script is the last push and signatures cover the legacy hash.
 - **Only the hash types real signatures showed:** each algorithm is checked under the types found
   on mainnet, so a real signature backs every path. Any other type is counted as not checked.
-- **Not checked, and counted:** Taproot script paths, P2WSH and P2SH scripts other than P2WPKH,
-  pay-to-anchor outputs, a Taproot annex, and the hash types above.
+- **Not checked, and counted:** Taproot script paths, scripts other than multisig, pay-to-anchor
+  outputs, a Taproot annex, and the hash types above.
 
 ## How it's checked
 
@@ -96,20 +108,24 @@ check: bytes that don't hash to the transaction asked for, or bad arguments.
     should, and only there.
   - A hash type no mainnet input showed, like NONE or plain SINGLE, is reported as not checked,
     and one BIP341 doesn't define fails.
+  - Multisig, 2-of-2, 2-of-3 and 3-of-7, bare, inside P2SH and legacy, verifies. Then: two
+    signatures swapped, one used twice, one too few, a dummy that isn't empty, a script that
+    doesn't hash to the output. Each fails.
 - **End to end:** the CLI runs against a fake Esplora API serving those transactions:
   - a block's first transactions, or ones by `--tx`, are checked;
   - a signature that doesn't verify exits 1, and bytes that don't hash to the transaction asked
     for exit 2;
   - a rate-limited API is asked again;
   - bad arguments and an unreachable API exit 2.
-- **Mutation testing:** thirty-two deliberate bugs were planted one at a time, and the tests
-  caught every one.
-- **Live**, on 2026-11-28: all 8,863 signatures of block 977,916 that this checks verified.
+- **Mutation testing:** forty deliberate bugs were planted one at a time, and the tests caught
+  every one.
+- **Live**, on 2026-11-28: all 9,014 signatures of block 977,916 that this checks verified.
 
 ## Limits
 
-- **Signatures only.** It doesn't run scripts, so a P2WSH, a multisig or a Taproot script path
-  isn't checked, and neither are timelocks or whether an output was already spent.
+- **Signatures, and multisig, only.** It doesn't run scripts, so a script other than multisig, or
+  a Taproot script path, isn't checked, and neither are timelocks or whether an output was
+  already spent.
 - **The spent outputs come from the API.** A legacy signature doesn't commit to the spent amount,
   but SegWit and Taproot signatures do, so a wrong amount from the API fails them.
 - **Mainnet's hash types as found:** NONE, plain SINGLE, Taproot ALL|ANYONECANPAY and the
