@@ -1,0 +1,22 @@
+{
+  "name": "btc-sig-check",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Checks Bitcoin transaction signatures from their raw bytes: rebuilds each input's legacy, BIP143 or BIP341 signature hash and verifies its ECDSA or Schnorr signature",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "btc-sig-check": "src/main.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "typescript": "^7.0.2"
+  }
+}
