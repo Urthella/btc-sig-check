@@ -52,7 +52,7 @@ export interface Report {
   block?: Fetched["block"];
   transactions: number;
   inputs: number;
-  /** By kind: signatures that verify, that don't, and each hash type seen. */
+  /** By kind: inputs whose signatures verify, those whose don't, and each hash type seen. */
   kinds: Record<string, { verified: number; failed: number; hashTypes: Record<string, number> }>;
   /** Inputs not checked, by why. */
   unchecked: Record<string, number>;
@@ -83,19 +83,19 @@ export function audit({ block, txs }: Fetched): Report {
 export const exitCode = (report: Report) => (report.failures.length ? 1 : 0);
 
 const number = (n: number) => n.toLocaleString("en-US");
-const KIND_NAMES: Record<string, string> = { p2pkh: "P2PKH", p2wpkh: "P2WPKH", "p2sh-p2wpkh": "P2WPKH in P2SH", p2tr: "Taproot key path", "p2wsh-multisig": "P2WSH multisig", "p2sh-p2wsh-multisig": "P2WSH multisig in P2SH", "p2sh-multisig": "P2SH multisig" };
+const KIND_NAMES: Record<string, string> = { p2pkh: "P2PKH", p2wpkh: "P2WPKH", p2sh: "P2SH", p2wsh: "P2WSH", "p2sh-p2wpkh": "P2WPKH in P2SH", "p2sh-p2wsh": "P2WSH in P2SH", p2tr: "Taproot key path", "p2wsh-multisig": "P2WSH multisig", "p2sh-p2wsh-multisig": "P2WSH multisig in P2SH", "p2sh-multisig": "P2SH multisig" };
 
 export function describe(report: Report): string {
   const of = report.block ? `the first ${number(report.transactions)} of block ${number(report.block.height)}'s ${number(report.block.transactions)} transactions, ${report.block.hash}` : `${number(report.transactions)} transactions`;
   const lines = [`${of}: ${number(report.inputs)} inputs`];
   for (const [kind, k] of Object.entries(report.kinds).sort((a, b) => b[1].verified + b[1].failed - (a[1].verified + a[1].failed))) {
     const types = Object.entries(k.hashTypes).sort((a, b) => b[1] - a[1]).map(([t, n]) => `${t} ${number(n)}`).join(", ");
-    lines.push(`  ${KIND_NAMES[kind] ?? kind}: ${number(k.verified)} of ${number(k.verified + k.failed)} signatures verify (${types})`);
+    lines.push(`  ${KIND_NAMES[kind] ?? kind}: ${number(k.verified)} of ${number(k.verified + k.failed)} inputs verify (${types})`);
   }
   for (const f of report.failures.slice(0, 10)) lines.push(`    ${f.txid}:${f.index}: ${f.reason}`);
   const skipped = Object.entries(report.unchecked).sort((a, b) => b[1] - a[1]);
   if (skipped.length) lines.push(`  not checked: ${skipped.map(([why, n]) => `${number(n)} × ${why}`).join("; ")}`);
   const checked = Object.values(report.kinds).reduce((s, k) => s + k.verified + k.failed, 0);
-  lines.push(`  check: ${number(checked - report.failures.length)} of ${number(checked)} signatures verify`);
+  lines.push(`  check: ${number(checked - report.failures.length)} of ${number(checked)} inputs verify`);
   return lines.join("\n");
 }

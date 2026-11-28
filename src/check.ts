@@ -58,13 +58,19 @@ function segwitV0(tx: Tx, i: number, kind: string, witness: Buffer[], program: B
   const hashType = sig.at(-1) ?? 0;
   const result: InputResult = { index: i, kind, hashType: typeName(hashType) };
   if (!hash160(key).equals(program)) return { ...result, ok: false, reason: "the key doesn't hash to the output's key hash" };
+  if (!sig.length) return { ...result, ok: false, reason: "an empty signature" };
   if (!CHECKED.bip143.includes(hashType)) return { ...result, reason: unseen(hashType) };
   const ok = ecdsaVerify(key, bip143Preimage(tx, i, p2pkhScript(program), amount, hashType), sig.subarray(0, -1));
   return { ...result, ok, reason: ok ? undefined : "the signature doesn't verify" };
 }
 
+interface Multisig {
+  m: number;
+  keys: Buffer[];
+}
+
 /** OP_m <key>... OP_n OP_CHECKMULTISIG, as its threshold and keys; null for any other script. */
-function parseMultisig(script: Buffer): { m: number; keys: Buffer[] } | null {
+function parseMultisig(script: Buffer): Multisig | null {
   const [m, n] = [script[0] - 0x50, (script.at(-2) ?? 0) - 0x50];
   if (script.at(-1) !== 0xae || m < 1 || n < m || n > 16) return null;
   const keys: Buffer[] = [];
@@ -82,13 +88,16 @@ function parseMultisig(script: Buffer): { m: number; keys: Buffer[] } | null {
  * OP_CHECKMULTISIG: an empty dummy item, then m signatures, each verifying against a key after the
  * last one that did, in the keys' order. `preimage` gives what a signature of each hash type signs.
  */
-function multisig(i: number, kind: string, items: Buffer[], script: Buffer, checked: number[], preimage: (hashType: number) => Buffer): InputResult {
-  const ms = parseMultisig(script)!;
-  const [dummy, ...sigs] = items;
+function multisig(i: number, kind: string, items: Buffer[], ms: Multisig, legacy: boolean, preimage: (hashType: number) => Buffer): InputResult {
+  // Only a witness script must leave a clean stack (BIP141): a legacy one may leave items under the dummy.
+  const [dummy, ...sigs] = legacy ? items.slice(-(ms.m + 1)) : items;
+  const checked = legacy ? CHECKED.legacy : CHECKED.bip143;
   const types = sigs.map((sig) => sig.at(-1) ?? 0);
   const result: InputResult = { index: i, kind, hashType: new Set(types).size === 1 ? typeName(types[0]) : "mixed" };
-  if (!dummy || dummy.length) return { ...result, ok: false, reason: "the dummy item isn't empty" };
   if (sigs.length !== ms.m) return { ...result, ok: false, reason: `${sigs.length} signatures for a ${ms.m}-of-${ms.keys.length}` };
+  // BIP147 made a dummy that isn't empty invalid from SegWit's activation, at block 481,824.
+  if (dummy.length) return legacy ? { ...result, reason: "a legacy dummy item that isn't empty, which blocks before SegWit allowed, isn't checked" } : { ...result, ok: false, reason: "the dummy item isn't empty" };
+  if (sigs.some((sig) => !sig.length)) return { ...result, ok: false, reason: "an empty signature" };
   const other = types.find((t) => !checked.includes(t));
   if (other !== undefined) return { ...result, reason: unseen(other) };
   let k = 0;
@@ -105,8 +114,9 @@ function multisig(i: number, kind: string, items: Buffer[], script: Buffer, chec
 function p2wsh(tx: Tx, i: number, kind: string, witness: Buffer[], program: Buffer, amount: bigint): InputResult {
   const script = witness.at(-1) ?? Buffer.alloc(0);
   if (!sha256(script).equals(program)) return { index: i, kind, ok: false, reason: "the witness script doesn't hash to the output's script hash" };
-  if (!parseMultisig(script)) return { index: i, kind, reason: "a P2WSH script other than multisig isn't checked" };
-  return multisig(i, `${kind}-multisig`, witness.slice(0, -1), script, CHECKED.bip143, (hashType) => bip143Preimage(tx, i, script, amount, hashType));
+  const ms = parseMultisig(script);
+  if (!ms) return { index: i, kind, reason: "a P2WSH script other than multisig isn't checked" };
+  return multisig(i, `${kind}-multisig`, witness.slice(0, -1), ms, false, (hashType) => bip143Preimage(tx, i, script, amount, hashType));
 }
 
 function checkInput(tx: Tx, i: number, spent: Spent[]): InputResult {
@@ -119,21 +129,27 @@ function checkInput(tx: Tx, i: number, spent: Spent[]): InputResult {
     const hashType = sig.at(-1) ?? 0;
     const result: InputResult = { index: i, kind: "p2pkh", hashType: typeName(hashType) };
     if (!hash160(key).equals(script.subarray(3, 23))) return { ...result, ok: false, reason: "the key doesn't hash to the output's key hash" };
+    // A script may push an empty signature, which has no hash type and always fails.
+    if (!sig.length) return { ...result, ok: false, reason: "an empty signature" };
     if (!CHECKED.legacy.includes(hashType)) return { ...result, reason: unseen(hashType) };
     const ok = ecdsaVerify(key, legacyPreimage(tx, i, script, hashType), sig.subarray(0, -1));
     return { ...result, ok, reason: ok ? undefined : "the signature doesn't verify" };
   }
   if (isP2WPKH(script)) return segwitV0(tx, i, "p2wpkh", input.witness, script.subarray(2), value);
   if (isP2SH(script)) {
-    // The redeem script is the scriptSig's last push.
     const items = pushes(input.scriptSig);
     const redeem = items?.at(-1);
-    const kind = !redeem ? "p2sh" : isP2WPKH(redeem) && items!.length === 1 ? "p2sh-p2wpkh" : isP2WSH(redeem) && items!.length === 1 ? "p2sh-p2wsh" : parseMultisig(redeem) ? "p2sh-multisig" : "p2sh";
-    if (kind === "p2sh") return { index: i, kind, reason: "a P2SH script other than P2WPKH, P2WSH or multisig isn't checked" };
-    if (!hash160(redeem!).equals(script.subarray(2, 22))) return { index: i, kind, ok: false, reason: "the redeem script doesn't hash to the output's script hash" };
-    if (kind === "p2sh-p2wpkh") return segwitV0(tx, i, kind, input.witness, redeem!.subarray(2), value);
-    if (kind === "p2sh-p2wsh") return p2wsh(tx, i, kind, input.witness, redeem!.subarray(2), value);
-    return multisig(i, kind, items!.slice(0, -1), redeem!, CHECKED.legacy, (hashType) => legacyPreimage(tx, i, redeem!, hashType));
+    const other: InputResult = { index: i, kind: "p2sh", reason: "a P2SH script other than P2WPKH, P2WSH or multisig isn't checked" };
+    if (!items || !redeem) return other;
+    if (!hash160(redeem).equals(script.subarray(2, 22))) return { index: i, kind: "p2sh", ok: false, reason: "the redeem script doesn't hash to the output's script hash" };
+    if (isP2WPKH(redeem) || isP2WSH(redeem)) {
+      const kind = isP2WPKH(redeem) ? "p2sh-p2wpkh" : "p2sh-p2wsh";
+      // BIP141: anything else in the scriptSig would change the txid without breaking a signature.
+      if (input.scriptSig.length !== redeem.length + 1) return { index: i, kind, ok: false, reason: "the scriptSig must push the SegWit program alone" };
+      return (isP2WPKH(redeem) ? segwitV0 : p2wsh)(tx, i, kind, input.witness, redeem.subarray(2), value);
+    }
+    const ms = parseMultisig(redeem);
+    return ms ? multisig(i, "p2sh-multisig", items.slice(0, -1), ms, true, (hashType) => legacyPreimage(tx, i, redeem, hashType)) : other;
   }
   if (isP2TR(script)) {
     // BIP341: with two or more witness items, a last one starting 0x50 is an annex, which no

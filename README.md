@@ -45,15 +45,15 @@ node src/main.ts --block 977916 --txs 10000
 
 ```text
 the first 2,200 of block 977,916's 2,200 transactions, 0000000000000000000165a200059fb955efb8bac81fdb1c718b254b2b5c8ea5: 9,601 inputs
-  P2WPKH: 5,009 of 5,009 signatures verify (ALL 5,008, ALL|ANYONECANPAY 1)
-  Taproot key path: 1,607 of 1,607 signatures verify (DEFAULT 1,077, ALL 518, SINGLE|ANYONECANPAY 12)
-  P2PKH: 1,546 of 1,546 signatures verify (ALL 1,545, ALL|ANYONECANPAY 1)
-  P2WPKH in P2SH: 701 of 701 signatures verify (ALL 701)
-  P2WSH multisig: 71 of 71 signatures verify (ALL 71)
-  P2WSH multisig in P2SH: 70 of 70 signatures verify (ALL 70)
-  P2SH multisig: 10 of 10 signatures verify (ALL 10)
+  P2WPKH: 5,009 of 5,009 inputs verify (ALL 5,008, ALL|ANYONECANPAY 1)
+  Taproot key path: 1,607 of 1,607 inputs verify (DEFAULT 1,077, ALL 518, SINGLE|ANYONECANPAY 12)
+  P2PKH: 1,546 of 1,546 inputs verify (ALL 1,545, ALL|ANYONECANPAY 1)
+  P2WPKH in P2SH: 701 of 701 inputs verify (ALL 701)
+  P2WSH multisig: 71 of 71 inputs verify (ALL 71)
+  P2WSH multisig in P2SH: 70 of 70 inputs verify (ALL 70)
+  P2SH multisig: 10 of 10 inputs verify (ALL 10)
   not checked: 393 × a pay-to-anchor output has no signature; 169 × a Taproot script path spend isn't checked; 25 × a P2WSH script other than multisig isn't checked
-  check: 9,014 of 9,014 signatures verify
+  check: 9,014 of 9,014 inputs verify
 ```
 
 - `--block HEIGHT|HASH` picks the block: the newest by default.
@@ -74,7 +74,8 @@ check: bytes that don't hash to the transaction asked for, or bad arguments.
   hash, and the signature covers the legacy hash: the transaction with this input's script code
   and no other input's script. ALL and ALL|ANYONECANPAY are checked.
 - **P2WPKH, bare or inside P2SH**: the witness holds a signature and a key that must hash to the
-  program (inside P2SH, the redeem script must hash to the output's hash too), and the signature
+  program (inside P2SH, the redeem script must hash to the output's hash too, and be the
+  scriptSig's one push, as BIP141 says), and the signature
   covers BIP143's hash: the input's own amount, the prevouts, sequences and outputs as the hash
   type says. ALL, ALL|ANYONECANPAY and SINGLE|ANYONECANPAY are checked.
 - **Taproot key paths**: the witness's one item is a 64-byte signature, DEFAULT, or 65 bytes with
@@ -83,14 +84,18 @@ check: bytes that don't hash to the transaction asked for, or bad arguments.
   SINGLE|ANYONECANPAY are checked; a type BIP341 doesn't define fails.
 - **Multisig**, `OP_m <key>... OP_n OP_CHECKMULTISIG`, as `OP_CHECKMULTISIG` runs it:
   - an empty dummy item, then m signatures, each verifying against a key after the last one that
-    did, so they must come in the keys' order, and no key counts twice;
+    did, so they must come in the keys' order, and no key counts twice; an empty signature fails;
   - in P2WSH, the witness script must hash to the output's program and signatures cover BIP143's
-    hash of it; inside P2SH, the redeem script must hash to the output's hash first;
-  - in legacy P2SH, the redeem script is the last push and signatures cover the legacy hash.
+    hash of it; inside P2SH, the redeem script must hash to the output's hash first, and be the
+    scriptSig's one push;
+  - in legacy P2SH, the redeem script is the last push and signatures cover the legacy hash. Items
+    under the dummy are allowed, since only a witness script must leave a clean stack, and a dummy
+    that isn't empty, which blocks before SegWit's, 481,824, allowed, is counted as not checked;
+  - the report counts inputs, not signatures: a multisig input's signatures pass or fail together.
 - **Only the hash types real signatures showed:** each algorithm is checked under the types found
   on mainnet, so a real signature backs every path. Any other type is counted as not checked.
 - **Not checked, and counted:** Taproot script paths, scripts other than multisig, pay-to-anchor
-  outputs, a Taproot annex, and the hash types above.
+  outputs, a Taproot annex, a legacy multisig dummy that isn't empty, and the hash types above.
 
 ## How it's checked
 
@@ -103,29 +108,32 @@ check: bytes that don't hash to the transaction asked for, or bad arguments.
   by scanning blocks 820,000 to 820,002 and 977,914 to 977,916, and the first 25 of block 977,915.
   - Every saved transaction parses to its own ID, and every signature of a kind this checks
     verifies.
-  - Then they're changed: a signature, a key or redeem script that doesn't hash to the output,
-    an amount, a 65-byte signature with hash type 0. Each fails where its algorithm says it
-    should, and only there.
+  - Then they're changed: a signature, an empty one, a key or redeem script that doesn't hash to
+    the output, an amount, a 65-byte signature with hash type 0. Each fails where its algorithm
+    says it should, and only there.
   - A hash type no mainnet input showed, like NONE or plain SINGLE, is reported as not checked,
     and one BIP341 doesn't define fails.
   - Multisig, 2-of-2, 2-of-3 and 3-of-7, bare, inside P2SH and legacy, verifies. Then: two
-    signatures swapped, one used twice, one too few, a dummy that isn't empty, a script that
-    doesn't hash to the output. Each fails.
+    signatures swapped, one used twice, one too few, one empty, one forged, a dummy that isn't
+    empty, a witness script that doesn't hash to its output, an extra item under the dummy. Each
+    fails, but the extra item still verifies in legacy P2SH, which allows it.
+  - Inside P2SH, a SegWit program pushed with OP_PUSHDATA1 or after another push fails, and a
+    redeem script other than the three stays unchecked.
 - **End to end:** the CLI runs against a fake Esplora API serving those transactions:
   - a block's first transactions, or ones by `--tx`, are checked;
   - a signature that doesn't verify exits 1, and bytes that don't hash to the transaction asked
     for exit 2;
   - a rate-limited API is asked again;
   - bad arguments and an unreachable API exit 2.
-- **Mutation testing:** forty deliberate bugs were planted one at a time, and the tests caught
+- **Mutation testing:** forty-eight deliberate bugs were planted one at a time, and the tests caught
   every one.
-- **Live**, on 2026-11-28: all 9,014 signatures of block 977,916 that this checks verified.
+- **Live**, on 2026-11-28: all 9,014 inputs of block 977,916 that this checks verified.
 
 ## Limits
 
 - **Signatures, and multisig, only.** It doesn't run scripts, so a script other than multisig, or
-  a Taproot script path, isn't checked, and neither are timelocks or whether an output was
-  already spent.
+  a Taproot script path, isn't checked, and neither are timelocks, whether an output was
+  already spent, or a witness on an input that shouldn't have one.
 - **The spent outputs come from the API.** A legacy signature doesn't commit to the spent amount,
   but SegWit and Taproot signatures do, so a wrong amount from the API fails them.
 - **Mainnet's hash types as found:** NONE, plain SINGLE, Taproot ALL|ANYONECANPAY and the

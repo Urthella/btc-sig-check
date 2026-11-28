@@ -70,9 +70,10 @@ test("checks a block's transactions, exit 0", async () => {
   const { code, stdout, stderr } = await run();
   assert.equal(code, 0, stderr);
   assert.match(stdout, new RegExp(`^the first 25 of block 977,915's 25 transactions, ${HASH}: [\\d,]+ inputs\n`));
-  assert.match(stdout, /\n  P2WPKH: (\d+) of \1 signatures verify \(ALL \d+/);
-  assert.match(stdout, /\n  check: 33 of 33 signatures verify$/m);
-  assert.match(stdout, /\n  P2WSH multisig: 1 of 1 signatures verify \(ALL 1\)\n/);
+  // Counted by input: a multisig input's signatures pass or fail together.
+  assert.match(stdout, /\n  P2WPKH: (\d+) of \1 inputs verify \(ALL \d+/);
+  assert.match(stdout, /\n  check: 33 of 33 inputs verify$/m);
+  assert.match(stdout, /\n  P2WSH multisig: 1 of 1 inputs verify \(ALL 1\)\n/);
 });
 
 test("--block and --txs pick which transactions", async () => {
