@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { gunzipSync } from "node:zlib";
 
-import { parseTransaction } from "../src/bitcoin.ts";
+import { type Input, hash160, parseTransaction } from "../src/bitcoin.ts";
 import { type Spent, checkTransaction } from "../src/check.ts";
 
 interface Saved {
@@ -27,7 +27,7 @@ test("every kind of input this checks verifies, under each signature hash type f
   for (const [name, s] of Object.entries(kinds)) {
     const [kind, hashType] = name.split(" ");
     const results = check(s);
-    if (["script", undefined].includes(hashType) || name === "p2sh multisig" || name === "p2a") continue;
+    if (["script", undefined].includes(hashType) || name.includes("multisig") || name === "p2a") continue;
     assert.ok(results.some((r) => r.kind === kind && r.hashType === hashType && r.ok), `${name}: ${JSON.stringify(results.filter((r) => !r.ok).slice(0, 2))}`);
     for (const r of results.filter((r) => r.ok !== undefined)) assert.equal(r.ok, true, `${name} input ${r.index}: ${r.reason}`);
   }
@@ -37,8 +37,7 @@ test("inputs this doesn't check are reported with why, never passed", () => {
   const { kinds } = load();
   const reasons = (name: string) => check(kinds[name]).filter((r) => r.ok === undefined).map((r) => r.reason);
   assert.ok(reasons("p2tr script path").some((r) => /a Taproot script path/.test(r!)));
-  assert.ok(reasons("p2wsh").some((r) => /a P2WSH script/.test(r!)));
-  assert.ok(reasons("p2sh multisig").some((r) => /a P2SH script other than P2WPKH/.test(r!)));
+  assert.ok(reasons("p2wsh script").some((r) => /a P2WSH script other than multisig/.test(r!)));
   assert.ok(reasons("p2a").includes("a pay-to-anchor output has no signature"));
 });
 
@@ -52,7 +51,7 @@ test("every checkable input of a block's first 25 transactions verifies", () => 
       checked++;
     }
   }
-  assert.equal(checked, 31, "the page's 31 inputs of kinds this checks");
+  assert.equal(checked, 33, "the page's 33 inputs of kinds this checks, two of them multisig");
 });
 
 /** The results of a saved transaction after `change` edits its parsed form or spent outputs. */
@@ -150,4 +149,103 @@ test("a P2PKH key that doesn't hash to the output fails", () => {
     "p2pkh",
   );
   assert.equal(r.reason, "the key doesn't hash to the output's key hash");
+});
+
+const MULTISIG = ["p2wsh-multisig", "p2sh-p2wsh-multisig", "p2sh-multisig"];
+
+test("multisig verifies, bare P2WSH, inside P2SH, and legacy P2SH", () => {
+  const { kinds } = load();
+  const seen = new Set<string>();
+  for (const name of ["p2wsh-multisig 2-of-3", "p2wsh-multisig 2-of-2", "p2wsh-multisig 3-of-7", "p2sh-p2wsh-multisig 2-of-3"]) {
+    const results = check(kinds[name]).filter((r) => MULTISIG.includes(r.kind));
+    assert.ok(results.length, name);
+    for (const r of results) {
+      assert.equal(r.ok, true, `${name} input ${r.index}: ${r.reason}`);
+      seen.add(r.kind);
+    }
+  }
+  assert.deepEqual([...seen].sort(), [...MULTISIG].sort());
+  assert.equal(check(kinds[LEGACY])[12].kind, "p2sh-multisig", "input 12 is a legacy P2SH 2-of-3");
+});
+
+test("scripts other than multisig stay unchecked, bare or inside P2SH", () => {
+  const { kinds } = load();
+  assert.ok(check(kinds["p2wsh script"]).some((r) => r.reason === "a P2WSH script other than multisig isn't checked"));
+  assert.ok(check(kinds["p2sh-p2wsh script"]).some((r) => r.kind === "p2sh-p2wsh" && r.reason === "a P2WSH script other than multisig isn't checked"));
+});
+
+/** The result of a saved transaction's first input of `kind`, after `change` edits that input. */
+function inputAfter(name: string, kind: string, change: (input: Input) => void) {
+  const i = check(load().kinds[name]).find((r) => r.kind === kind)!.index;
+  return changed(name, (tx) => change(tx.inputs[i]))[i];
+}
+// Its input 12 is the one legacy P2SH multisig saved.
+const LEGACY = "p2wsh-multisig 2-of-3";
+
+test("multisig follows OP_CHECKMULTISIG: signatures in the keys' order, an empty dummy, a script that hashes to the output", () => {
+  const after = (change: (w: Buffer[]) => void) => inputAfter("p2wsh-multisig 2-of-3", "p2wsh-multisig", (input) => change(input.witness));
+  const swapped = after((w) => ([w[1], w[2]] = [w[2], w[1]]));
+  assert.deepEqual([swapped.ok, swapped.reason], [false, "the signatures don't match the keys in their order"]);
+  const short = after((w) => w.splice(2, 1));
+  assert.deepEqual([short.ok, short.reason], [false, "1 signatures for a 2-of-3"]);
+  const dummy = after((w) => (w[0] = Buffer.of(1)));
+  assert.deepEqual([dummy.ok, dummy.reason], [false, "the dummy item isn't empty"]);
+  const script = after((w) => (w.at(-1)![5] ^= 1));
+  assert.deepEqual([script.ok, script.reason], [false, "the witness script doesn't hash to the output's script hash"]);
+  const forged = after((w) => (w[1][10] ^= 1));
+  assert.equal(forged.ok, false);
+  // One signature twice: a key can't be matched again.
+  const twice = after((w) => (w[2] = w[1]));
+  assert.deepEqual([twice.ok, twice.reason], [false, "the signatures don't match the keys in their order"]);
+  const unseen = after((w) => (w[2][w[2].length - 1] = 0x02));
+  assert.deepEqual([unseen.ok, unseen.reason], [undefined, "hash type NONE, which no mainnet input of this kind this saw uses, isn't checked"]);
+});
+
+test("a legacy script may leave items under the dummy, a witness script may not", () => {
+  const legacy = inputAfter(LEGACY, "p2sh-multisig", (input) => (input.scriptSig = Buffer.concat([Buffer.of(0), input.scriptSig])));
+  assert.deepEqual([legacy.kind, legacy.ok], ["p2sh-multisig", true]);
+  const witness = inputAfter("p2wsh-multisig 2-of-3", "p2wsh-multisig", ({ witness: w }) => w.unshift(Buffer.alloc(0)));
+  assert.deepEqual([witness.ok, witness.reason], [false, "3 signatures for a 2-of-3"]);
+});
+
+test("an empty signature fails, whatever the kind", () => {
+  // P2PKH's scriptSig: OP_0 for the signature, then the key's push as it was.
+  const p2pkh = inputAfter("p2pkh ALL", "p2pkh", (input) => (input.scriptSig = Buffer.concat([Buffer.of(0), input.scriptSig.subarray(1 + input.scriptSig[0])])));
+  const p2wpkh = inputAfter("p2wpkh ALL", "p2wpkh", ({ witness: w }) => (w[0] = Buffer.alloc(0)));
+  const multisig = inputAfter("p2wsh-multisig 2-of-3", "p2wsh-multisig", ({ witness: w }) => (w[1] = Buffer.alloc(0)));
+  for (const r of [p2pkh, p2wpkh, multisig]) assert.deepEqual([r.ok, r.reason], [false, "an empty signature"], r.kind);
+});
+
+test("multisig fails inside P2SH and in legacy P2SH too, and signatures may mix hash types", () => {
+  const nested = inputAfter("p2sh-p2wsh-multisig 2-of-3", "p2sh-p2wsh-multisig", ({ witness: w }) => (w[1][10] ^= 1));
+  assert.deepEqual([nested.ok, nested.reason], [false, "the signatures don't match the keys in their order"]);
+  // After OP_0 comes the first signature's push: flip a byte of it.
+  const legacy = inputAfter(LEGACY, "p2sh-multisig", (input) => (input.scriptSig[12] ^= 1));
+  assert.deepEqual([legacy.ok, legacy.reason], [false, "the signatures don't match the keys in their order"]);
+  // Each signature is checked under its own hash type: ALL|ANYONECANPAY signs another hash than the ALL this was signed with.
+  const mixed = inputAfter("p2wsh-multisig 2-of-3", "p2wsh-multisig", ({ witness: w }) => (w[2][w[2].length - 1] = 0x81));
+  assert.deepEqual([mixed.hashType, mixed.ok], ["mixed", false]);
+});
+
+test("a P2SH script other than P2WPKH, P2WSH or multisig isn't checked", () => {
+  // OP_1 as the redeem script, which anyone can spend, in place of a P2PKH input.
+  const redeem = Buffer.of(0x51);
+  const r = changed("p2pkh ALL", (tx, spent) => {
+    tx.inputs[0].scriptSig = Buffer.concat([Buffer.of(1), redeem]);
+    spent[0] = { ...spent[0], script: Buffer.concat([Buffer.from("a914", "hex"), hash160(redeem), Buffer.from("87", "hex")]) };
+  })[0];
+  assert.deepEqual([r.kind, r.ok, r.reason], ["p2sh", undefined, "a P2SH script other than P2WPKH, P2WSH or multisig isn't checked"]);
+});
+
+test("a SegWit program inside P2SH must be the scriptSig's one push", () => {
+  // Its scriptSig is 0x16 and the program: 0x4c in front makes that an OP_PUSHDATA1 push.
+  const pushdata = inputAfter("p2sh-p2wpkh ALL", "p2sh-p2wpkh", (input) => (input.scriptSig = Buffer.concat([Buffer.of(0x4c), input.scriptSig])));
+  const extra = inputAfter("p2sh-p2wsh-multisig 2-of-3", "p2sh-p2wsh-multisig", (input) => (input.scriptSig = Buffer.concat([Buffer.of(0), input.scriptSig])));
+  for (const r of [pushdata, extra]) assert.deepEqual([r.ok, r.reason], [false, "the scriptSig must push the SegWit program alone"], r.kind);
+});
+
+test("a legacy dummy that isn't empty, which blocks before SegWit allowed, isn't checked", () => {
+  // The scriptSig starts with OP_0, the dummy: push one byte instead.
+  const r = inputAfter(LEGACY, "p2sh-multisig", (input) => (input.scriptSig = Buffer.concat([Buffer.of(1, 1), input.scriptSig.subarray(1)])));
+  assert.deepEqual([r.ok, r.reason], [undefined, "a legacy dummy item that isn't empty, which blocks before SegWit allowed, isn't checked"]);
 });
